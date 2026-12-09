@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ktc-scada-mcp"
+dynamic = ["version"]
+description = "Unofficial MCP server and client for the KTC Online building automation portal (Manodo Server)"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.9"
+authors = [{ name = "Mikael Wedlund" }]
+
+[project.urls]
+Repository = "https://github.com/draca-glitch/KTC-SCADA-MCP"
+
+[project.scripts]
+ktc = "ktc_scada.client:main"
+ktc-mcp = "ktc_scada.server:main"
+
+[tool.setuptools]
+packages = ["ktc_scada"]
+
+[tool.setuptools.dynamic]
+version = { attr = "ktc_scada.__version__" }
