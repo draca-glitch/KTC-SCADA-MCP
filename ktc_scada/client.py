@@ -30,6 +30,7 @@ KTCUnconfirmed and is never a reason for a second try. The methods in NEVER are 
 all; they are listed so that a refusal can say why.
 """
 import argparse
+import base64
 import contextlib
 import dataclasses
 import datetime
@@ -44,6 +45,7 @@ import os
 import re
 import secrets
 import sys
+import threading
 import time
 import unicodedata
 import urllib.error
@@ -95,13 +97,49 @@ LOG_TAIL = 2 * 1024 * 1024       # bytes of the log of writes that are read back
 MAX_TEXT = 200                   # characters of a text value
 MAX_ALARMS = 500                 # rows of the alarm list or the alarm history in one answer
 SEND_TIMEOUT = 120.0             # seconds a write may take to be answered: the plant is asked before the portal answers
+DEFAULT_WAIT, DEFAULT_SETTLE, DEFAULT_VERIFY = 60.0, 15.0, 30.0
+NO_LOG_ROOTS = ('/proc', '/sys', '/dev')          # a file there keeps nothing
+PLACEHOLDERS = frozenset({'', '-', '--', '---', '?', '??', 'n/a', 'na', 'nan', 'error', 'err', 'none', 'null', '#', '*'})
+_WITH_UNIT = re.compile(r'([+-]?[0-9]+(?:[.,][0-9]+)?)\s*([^\d\s.,+-][^\d]*)?')
+_THOUSANDS = re.compile(r'\s*[+-]?[1-9][0-9]{0,2}[.,][0-9]{3}\s*')
 ALARM_MODULES = {False: ('Manodo.SCADA.AlarmHandler', 'alarm list'), True: ('Manodo.Scada.AlarmHistory', 'alarm history')}
 NUMBER = re.compile(r'-?\d+(?:\.\d+)?')
 SPACES = dict.fromkeys(map(ord, ' \xa0  '))
 
 
+_secrets = {}                    # a secret of this process -> the forms it may take in a text, longest first
+_secrets_lock = threading.Lock()
+
+
+def remember_secret(value):
+    """A value that must never leave in an error text or a log line: the password, a session
+    cookie, the session GUID. Short values are left alone: they would blank out ordinary words."""
+    if not isinstance(value, str) or len(value) < 4:
+        return
+    raw = value.encode('utf-8')
+    forms = {value, urllib.parse.quote(value, safe=''), urllib.parse.quote(value), urllib.parse.quote_plus(value),
+             json.dumps(value)[1:-1], json.dumps(value, ensure_ascii=False)[1:-1], repr(value)[1:-1],
+             html.escape(value), html.escape(value, quote=False), raw.hex(), raw.hex().upper()}
+    for b64 in (base64.b64encode(raw).decode(), base64.urlsafe_b64encode(raw).decode()):
+        forms |= {b64, b64.rstrip('=')}
+    with _secrets_lock:
+        _secrets.setdefault(value, sorted((f for f in forms if f), key=len, reverse=True))
+
+
+def scrub(text):
+    """A text with every secret of this process replaced by ***, in each of its common encodings."""
+    if not isinstance(text, str):
+        return text
+    with _secrets_lock:
+        forms = [f for fs in _secrets.values() for f in fs]
+    for form in sorted(forms, key=len, reverse=True):
+        text = text.replace(form, '***')
+    return text
+
+
 class KTCError(Exception):
-    pass
+    def __init__(self, *args):
+        super().__init__(*(scrub(a) for a in args))
 
 
 # ---------------------------------------------------------------- configuration
@@ -132,19 +170,22 @@ class Config:
     url: str
     customer: str
     user: str
-    password: str
+    password: str = dataclasses.field(repr=False)
     tz_name: str = 'Europe/Stockholm'
-    wait: float = 60.0
+    wait: float = DEFAULT_WAIT
+    settle: float = DEFAULT_SETTLE  # a picture is done once no new value has come for this long
     poll: float = 3.0
     cache: float = 45.0
     session_idle: float = 300.0
     timeout: float = 40.0
     allow_http: bool = False
     writes: bool = False           # KTC_WRITES=1: set-value and alarm acknowledge may be sent
-    verify: float = 30.0           # seconds a write waits to see the new value come back
+    verify: float = DEFAULT_VERIFY  # seconds a write waits to see the new value come back
     audit: str = AUDIT_FILE        # every write is appended here
+    switch_files: tuple = dataclasses.field(default=(), repr=False)   # where KTC_WRITES is read again before each change
 
     def __post_init__(self):
+        remember_secret(self.password)
         parts = urllib.parse.urlsplit(self.url)
         match = LOGIN_PAGE.match(parts.path)
         if parts.scheme not in ('http', 'https') or not parts.hostname or not match:
@@ -159,6 +200,21 @@ class Config:
     @property
     def tz(self):
         return zoneinfo.ZoneInfo(self.tz_name)
+
+    def writes_now(self):
+        """Whether changing the plant is switched on right now: KTC_WRITES as the files say it at
+        this moment, so that switching it off takes effect without a restart. A file that cannot be
+        read counts as off. A configuration made without files keeps the value it was made with."""
+        if not self.switch_files:
+            return self.writes
+        values = {}
+        try:
+            for path in self.switch_files:
+                if os.path.exists(path):
+                    values.update(read_env_file(path))
+        except (OSError, ValueError):
+            return False
+        return values.get('KTC_WRITES') == '1'
 
 
 def _read_optional(explicit, default):
@@ -192,11 +248,13 @@ def load_config(settings_file=None, secrets_file=None, environ=None):
         raise KTCError(f'{", ".join(missing)} not set (looked in the environment, {settings_path} and {secrets_path})')
     return Config(
         url=values['KTC_URL'], customer=values['KTC_CUSTOMER'], user=values['KTC_USER'], password=values['KTC_PASSWORD'],
-        tz_name=values.get('KTC_TZ', 'Europe/Stockholm'), wait=float(values.get('KTC_WAIT', 60)),
+        tz_name=values.get('KTC_TZ', 'Europe/Stockholm'), wait=float(values.get('KTC_WAIT', DEFAULT_WAIT)),
+        settle=float(values.get('KTC_SETTLE', DEFAULT_SETTLE)),
         poll=float(values.get('KTC_POLL', 3)), cache=float(values.get('KTC_CACHE', 45)),
         session_idle=float(values.get('KTC_SESSION_IDLE', 300)), timeout=float(values.get('KTC_TIMEOUT', 40)),
         allow_http=values.get('KTC_ALLOW_HTTP') == '1', writes=writes,
-        verify=float(values.get('KTC_VERIFY', 30)), audit=values.get('KTC_AUDIT') or AUDIT_FILE)
+        verify=float(values.get('KTC_VERIFY', DEFAULT_VERIFY)), audit=values.get('KTC_AUDIT') or AUDIT_FILE,
+        switch_files=(secrets_path, settings_path))
 
 
 # ---------------------------------------------------------------- parsers
@@ -262,7 +320,7 @@ def parse_status_details(fragment):
     """The portal's status table for the loaded picture (GetStatusDetails): the data source
     with its last update, then one block per component with a row per signal."""
     parser = _Rows()
-    parser.feed(fragment or '')
+    parser.feed(fragment if isinstance(fragment, str) else '')
     source, components, current = None, [], None
     pending_source = None
     for row in parser.rows:
@@ -302,7 +360,7 @@ def parse_symbol_menu(text):
     """The context menu of a symbol (GetSymbolContextMenuData MenuData): the blocks whose dialog
     can be opened and the alarm acknowledgements on offer."""
     blocks, acks = [], []
-    for section in (text or '').split(';'):
+    for section in (text if isinstance(text, str) else '').split(';'):
         kind, _, rest = section.partition(',')
         for entry in rest.split(','):
             label, _, command = entry.rpartition(':')
@@ -337,28 +395,79 @@ def _plain_number(value):
     return int(value) if float(value).is_integer() else float(value)
 
 
+def _number_in(raw):
+    """The number a current value of a number field holds, read by the rules of _number_wire once a
+    unit after it is set aside ('52,0 °C'); None when it holds no number."""
+    if type(raw) in (int, float):
+        wire = _number_wire(raw, MAX_DIGITS, digits=30)
+    elif isinstance(raw, str):
+        m = _WITH_UNIT.fullmatch(raw.strip())
+        wire = _number_wire(m.group(1), MAX_DIGITS, digits=30) if m else None
+    else:
+        wire = None
+    if not wire:
+        return None
+    return float(wire) if '.' in wire else int(wire)
+
+
+def _switch_states(texts):
+    """What a word means for a switch: {folded word: the states it can stand for}. The field's own
+    texts count beside true and false; a word that can stand for both states is ambiguous."""
+    states = {'false': {False}, 'true': {True}}
+    for i, text in enumerate((texts or [])[:2] if isinstance(texts, list) else []):
+        if isinstance(text, str) and text.strip():
+            states.setdefault(_fold(text.strip()), set()).add(bool(i))
+    return states
+
+
+def _switch_in(raw, texts):
+    if not isinstance(raw, str):
+        return raw if isinstance(raw, bool) else None
+    if _fold(raw.strip()) in ('true', 'false'):
+        return _fold(raw.strip()) == 'true'
+    meant = _switch_states(texts).get(_fold(raw.strip()), set())
+    return next(iter(meant)) if len(meant) == 1 else None
+
+
+def _choices(init):
+    return [e.split(':', 1) for e in init.get('EnumList') or [] if isinstance(e, str) and ':' in e]
+
+
+def _choice_in(raw, init):
+    """The text of the option a current value of a choice names; None unless it is one of them."""
+    if type(raw) not in (str, int) or not str(raw).strip():
+        return None
+    choices = _choices(init)
+    text, sep, key = str(raw).rpartition('{{{')
+    if sep:
+        return next((t for k, t in choices if k == key), None)
+    return next((t for k, t in choices if str(raw) in (k, t)), None)
+
+
+def _text_in(raw):
+    if not isinstance(raw, str) or '---' in raw or _fold(raw.strip()) in PLACEHOLDERS:
+        return None
+    return raw
+
+
 def current_value(kind, init):
-    """What InitSingleWrite says a field holds, as a value: (value, choices or None)."""
+    """What InitSingleWrite says a field holds, as a value: (value, choices or None). The value
+    is None unless the field plainly holds one: a number for a number field, one of the options
+    for a choice or a switch, a text that is not a placeholder such as '---' or 'n/a'."""
     raw = init.get('CurrentValue')
-    if raw in (None, '') or '---' in str(raw):
-        return None, None
-    raw = str(raw)
     if kind == 'number':
-        try:
-            return _plain_number(raw.replace(',', '.')), None
-        except ValueError:
-            return raw, None
+        return _number_in(raw), None
     if kind == 'switch':
-        return raw.lower() == 'true', init.get('TextBoolUserDefRes') or None
+        return _switch_in(raw, init.get('TextBoolUserDefRes')), init.get('TextBoolUserDefRes') or None
     if kind == 'choice':
-        return raw.split('{{{')[0], [e.split(':', 1)[-1] for e in init.get('EnumList') or []]
-    return raw, None
+        return _choice_in(raw, init), [t for _, t in _choices(init)]
+    return _text_in(raw), None
 
 
-def _number_wire(value, decimals):
+def _number_wire(value, decimals, digits=MAX_DIGITS):
     """A number as the portal's write call takes it: plain digits with a decimal point, never
     an exponent. None for anything that is not plainly a number."""
-    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+    if type(value) not in (int, float, str):
         return None
     try:
         if isinstance(value, float):
@@ -367,7 +476,7 @@ def _number_wire(value, decimals):
             text = str(value).strip()
     except (ValueError, OverflowError, decimal.InvalidOperation):
         return None
-    if not PLAIN_NUMBER.fullmatch(text) or sum(c.isdigit() for c in text) > MAX_DIGITS:
+    if not PLAIN_NUMBER.fullmatch(text) or sum(c.isdigit() for c in text) > digits:
         return None
     whole, _, fraction = text.lstrip('+').replace(',', '.').partition('.')
     if len(fraction) > decimals:
@@ -390,6 +499,9 @@ def wire_value(kind, init, value):
     tag = init.get('InternalTag')
     if kind == 'number':
         decimals = int(init.get('NoOfDecimals') or 0)
+        if isinstance(value, str) and _THOUSANDS.fullmatch(value):
+            raise KTCError(f'{tag}: {value.strip()} could be a number with a thousands separator or one with three decimals: '
+                           'write it without the separator (1000), or with the decimals it needs (1,5)')
         wire = _number_wire(value, decimals)
         if wire is None:
             raise KTCError(f'{tag} takes a plain number such as 55 or 55,5, not {_brief(value)}')
@@ -398,8 +510,8 @@ def wire_value(kind, init, value):
                                               f'at most {decimals} decimal{"" if decimals == 1 else "s"}') + f', not {value!r}')
         return (float(wire) if '.' in wire else int(wire)), wire
     if kind == 'choice':
-        choices = [e.split(':', 1) for e in init.get('EnumList') or [] if isinstance(e, str) and ':' in e]
-        said = str(value) if isinstance(value, (str, int)) and not isinstance(value, bool) else ''
+        choices = _choices(init)
+        said = str(value) if type(value) in (str, int) else ''
         hits = [c for c in choices if said and (said in (':'.join(c), c[0]) or _fold(said) == _fold(c[1]))]
         if len(hits) > 1:
             raise KTCError(f'{tag}: {said} could be ' + ' or '.join(f'"{k}:{t}"' for k, t in hits) + ': say it in that form')
@@ -408,15 +520,18 @@ def wire_value(kind, init, value):
         return hits[0][1], hits[0][0]
     if kind == 'switch':
         texts = init.get('TextBoolUserDefRes') or []
-        names = {'false': False, 'true': True, **{_fold(t): bool(i) for i, t in enumerate(texts[:2])}}
         if not isinstance(value, bool):
-            if not isinstance(value, str) or _fold(value) not in names:
+            meant = _switch_states(texts).get(_fold(value.strip()), set()) if isinstance(value, str) else set()
+            if len(meant) > 1:
+                raise KTCError(f'{tag}: "{value.strip()}" could mean off or on here (off is called "{texts[0]}", on "{texts[1]}"): '
+                               'give it as true or false without quotes')
+            if not meant:
                 raise KTCError(f'{tag} takes ' + (f'true, false, {texts[0]} or {texts[1]}' if len(texts) >= 2 else 'true or false'))
-            value = names[_fold(value)]
+            value = meant.pop()
         return value, 'True' if value else 'False'
     if kind == 'text':
         try:
-            if not isinstance(value, str) or len(value) > MAX_TEXT or not value.isprintable():
+            if type(value) is not str or len(value) > MAX_TEXT or not value.isprintable():
                 raise ValueError
             value.encode('utf-8')
         except ValueError:
@@ -428,12 +543,10 @@ def wire_value(kind, init, value):
 def _same_value(kind, raw, wire):
     if raw in (None, ''):
         return False
+    if kind == 'number':
+        number = _number_in(raw)
+        return number is not None and float(number) == float(wire)
     raw = str(raw)
-    try:
-        if kind == 'number':
-            return float(raw.replace(',', '.')) == float(wire)
-    except ValueError:
-        return False
     if kind == 'choice':
         return raw.split('{{{')[-1] == wire
     return raw.lower() == wire.lower() if kind == 'switch' else raw == wire
@@ -508,16 +621,39 @@ def open_writes(entries, now):
 
 def open_acks(entries, now):
     """The alarm acknowledgements in the log whose outcome is not known."""
+    return [w for w in recent_acks(entries, now) if w['state'] in ('sending', 'unknown')]
+
+
+def recent_acks(entries, now):
+    """The last acknowledgement of each alarm in the log that was accepted or whose outcome is not
+    known, younger than PENDING_HOURS: a second one of the same alarm deserves a warning."""
     names = ('system', 'component', 'alarm')
-    return [{**{n: w.get(n) for n in names}, 'sent_at': w.get('at')}
-            for w in _still_open(entries, 'acknowledge_alarm', names, ('sending', 'unknown'), now)]
+    return [{**{n: w.get(n) for n in names}, 'sent_at': w.get('at'), 'state': w.get('state')}
+            for w in _still_open(entries, 'acknowledge_alarm', names, ('sending', 'unknown', 'accepted'), now)]
+
+
+_redeemed = set()                 # the plans this process has sent: a plan is good for one change
+_redeemed_lock = threading.Lock()
+
+
+def _redeem(plan):
+    """Take a plan for its one use; refuse one that was used already or that prepare() did not make."""
+    key = plan.get('_id') if isinstance(plan, dict) else None
+    if not isinstance(key, str):
+        raise KTCError('this is not a plan made by prepare() or prepare_acknowledge(): make one with them')
+    with _redeemed_lock:
+        if key in _redeemed:
+            raise KTCError('this plan was used already: a plan is sent once. Make a new one, and look at the result of the '
+                           'first before sending anything again')
+        _redeemed.add(key)
 
 
 def collect_dynamics(seen, set_cmds):
     """Fold one GetOPCDynamics answer into what earlier polls gave: {(element, attribute): value}.
     The portal sends all values on some polls and only the changed ones on others."""
-    for cmd in set_cmds or []:
-        seen[(cmd['ElementId'], cmd['AttributeName'])] = cmd['AttributeValue']
+    for cmd in set_cmds if isinstance(set_cmds, list) else []:
+        if isinstance(cmd, dict) and isinstance(cmd.get('ElementId'), str) and isinstance(cmd.get('AttributeName'), str):
+            seen[(cmd['ElementId'], cmd['AttributeName'])] = cmd.get('AttributeValue')
     return seen
 
 
@@ -533,10 +669,11 @@ def assign_units(components, flow, dynamics):
     groups = flow['groups']
     texts = []                                       # (caption or '', number, unit, decimals)
     for (element, attribute), value in dynamics.items():
-        reading = parse_reading(value) if attribute.startswith('TextValue') else None
-        if not reading or not reading[1]:
+        reading = parse_reading(value) if attribute.startswith('TextValue') and isinstance(value, str) else None
+        number = element.split(':')[1] if element.count(':') >= 1 else ''
+        if not reading or not reading[1] or not number.isdigit():
             continue
-        n = int(element.split(':')[1])
+        n = int(number)
         owner = max((g for g in groups if g <= n), default=None)
         texts.append((flow['captions'].get(owner, ''),) + reading)
 
@@ -582,7 +719,7 @@ def local_time(clock, now):
 def parse_menu(text):
     """A menu string of the portal, ';SYSTEM_GRAPH,Name:id,Name:id' or ';SYSTEM_FILES,name:id#.ext'."""
     entries, carry = [], ''
-    for part in (text or '').split(',')[1:]:
+    for part in (text if isinstance(text, str) else '').split(',')[1:]:
         m = re.fullmatch(r'(.*):(\d+)(?:#(.*))?', part, re.S)
         if not m:
             carry += part + ','                       # a comma inside a name
@@ -605,6 +742,13 @@ def _js_string(raw):
 def parse_home(page):
     """What the start page carries: the GUID the flowchart calls need, who is logged in, the
     write level of the login and the navigation tree."""
+    try:
+        return _parse_home(page)
+    except (ValueError, RecursionError, KeyError, TypeError, AttributeError, IndexError):
+        raise KTCError('the start page of the portal could not be read') from None
+
+
+def _parse_home(page):
     guid = re.search(r"MANODO_OPC_DYNAMICS_GUID\s*=\s*'([^']*)'", page)
     if not guid:
         raise KTCError('the portal did not answer with its start page after the login')
@@ -709,7 +853,9 @@ class _Grid(_Markup):
         super().__init__()
         self.within = within
         self.rows, self.numbers, self.page, self.next = [], [], 1, None
+        self.dots_after, self.info = False, ''           # '...' after the current page: the pager hides later numbers
         self._row = self._cell = self._number = None
+        self._current_seen = False
 
     def element(self, tag, attrs):
         if self.within is not None and not any(i == self.within for _, i, _ in self.open):
@@ -740,6 +886,8 @@ class _Grid(_Markup):
             self._cell['text'].append(data)
         elif self._number is not None:
             self._number[1] += data
+        elif any('rgInfoPart' in c for _, _, c in self.open):
+            self.info += data
 
     def closed(self, tag):
         if tag == 'td' and self._cell is not None:
@@ -755,6 +903,9 @@ class _Grid(_Markup):
                 self.numbers.append(int(text))
                 if current:
                     self.page = int(text)
+                    self._current_seen = True
+            elif text.strip() in ('...', '\u2026') and self._current_seen:
+                self.dots_after = True
 
     @staticmethod
     def _alarm(cells):
@@ -776,12 +927,20 @@ class _Grid(_Markup):
 
 def parse_alarm_grid(page, within=None):
     """The alarm list or the alarm history as the portal's grid shows it: the rows of this page,
-    the number of the page and whether the pager knows a later one. `within` names the element
-    of a whole page that holds the grid."""
+    the number of the page, whether the pager knows a later one (a later number, or '...' after the
+    current one), and the number of rows when the pager states it. `within` names the element of a
+    whole page that holds the grid."""
     grid = _Grid(within)
     grid.feed(page)
     grid.close()
-    return {'rows': grid.rows, 'page': grid.page, 'more': any(n > grid.page for n in grid.numbers), 'next': grid.next}
+    counts = re.findall(r'\d+', grid.info)
+    return {'rows': grid.rows, 'page': grid.page, 'more': grid.dots_after or any(n > grid.page for n in grid.numbers),
+            'next': grid.next, 'total': int(counts[-1]) if counts else None}
+
+
+def _alarm_key(row):
+    """What tells one alarm from another in the grid, whatever its state does meanwhile."""
+    return tuple(row.get(k) for k in ('system', 'tag', 'text', 'raised'))
 
 
 def parse_delta(text):
@@ -849,14 +1008,21 @@ class KTC:
         if content_type:
             headers['Content-Type'] = content_type
         req = urllib.request.Request(urllib.parse.urljoin(self.config.base, path), data=data, headers=headers)
+        broken = (OSError, http.client.HTTPException, ValueError, AttributeError)
         try:
             with self._opener.open(req, timeout=timeout or self.config.timeout) as res:
-                return res.status, res.geturl(), res.headers.get('Content-Type', ''), res.read().decode('utf-8', 'replace')
+                answer = res.status, res.geturl(), res.headers.get('Content-Type', ''), res.read().decode('utf-8', 'replace')
         except urllib.error.HTTPError as e:
-            with e:
-                return e.code, e.geturl(), e.headers.get('Content-Type', ''), e.read().decode('utf-8', 'replace')
-        except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
+            try:                              # an error answer can break off too: its body is read here, not later
+                with e:
+                    answer = e.code, e.geturl(), (e.headers or {}).get('Content-Type', ''), e.read().decode('utf-8', 'replace')
+            except broken as inner:
+                raise KTCError(f'the portal did not answer: HTTP {e.code}, {inner or type(inner).__name__}') from None
+        except (urllib.error.URLError,) + broken as e:
             raise KTCError(f'the portal did not answer: {getattr(e, "reason", None) or e or type(e).__name__}') from None
+        for cookie in self._jar:
+            remember_secret(cookie.value)
+        return answer
 
     def _post(self, service, method, args, timeout=None):
         status, _, ctype, body = self._request(f'{SERVICES[service]}/{method}', json.dumps(args).encode('utf-8'),
@@ -865,7 +1031,7 @@ class KTC:
             raise _SessionGone(f'{method}: the portal asked for a login')         # it answered with its login page
         try:
             answer = json.loads(body)
-        except ValueError:
+        except (ValueError, RecursionError):
             raise KTCError(f'{method}: HTTP {status}, not a JSON answer: {body[:200]!r}') from None
         if not isinstance(answer, dict):
             raise KTCError(f'{method}: HTTP {status}, not the JSON object that was expected: {body[:200]!r}')
@@ -903,6 +1069,7 @@ class KTC:
         _, _, _, body = self._request(cfg.login_path, urllib.parse.urlencode(form).encode('utf-8'),
                                       'application/x-www-form-urlencoded')
         self.home = parse_home(body)
+        remember_secret(self.home['guid'])
         return self
 
     def logout(self):
@@ -911,7 +1078,7 @@ class KTC:
             return
         try:
             self.call('portal', 'AbandonSession')
-        except KTCError:
+        except Exception:                   # noqa: BLE001  ending a session must not hide what came before
             pass
         finally:
             self.home = None
@@ -935,14 +1102,14 @@ class KTC:
     # -- reads ---------------------------------------------------------------------
     def whoami(self):
         def read():
-            version = self.call('portal', 'GetCoreVersion') or {}
-            session = self.call('portal', 'RefreshSession') or {}
+            version, session = (r if isinstance(r, dict) else {} for r in (
+                self.call('portal', 'GetCoreVersion'), self.call('portal', 'RefreshSession')))
             home = self.home
             return {'user': home['user'], 'customer': home['customer'], 'customer_id': home['customer_id'],
                     'write_level': home['write_level'],
                     'portal': {'version': version.get('Version'), 'build': version.get('Build'), 'compiled': version.get('CompileTimeStr')},
                     'session_timeout_minutes': session.get('SessionTimeout'),
-                    'client': f'ktc-scada-mcp {__version__}, writes {"on" if self.config.writes else "off"}'}
+                    'client': f'ktc-scada-mcp {__version__}, writes {"on" if self.config.writes_now() else "off"}'}
         return self._read(read)
 
     def systems(self):
@@ -1003,13 +1170,22 @@ class KTC:
                 raise _StaleGuid(f'{method}: the portal no longer accepts the session GUID')
             if res.get('ErrorString'):
                 raise KTCError(f'{method}: {res["ErrorString"]}')
+        elif method in ('LoadFlowChart', 'GetOPCDynamics', 'LoadSubChart'):
+            raise KTCError(f'{method}: the portal answered without a result')
         return res
 
-    def _cycle(self, node, wait):
+    def _load(self, node):
+        """Load the picture of a node: (guid, chart)."""
         guid = self.home['guid']
         if guid == '-99':
             raise KTCError("the portal's data service for live values did not answer at login (GUID -99): try again later")
         chart = self._flow('LoadFlowChart', GUID=guid, systemIdStr=f'NAV_TREE_ID:{node["nav_id"]}', itemId=-1)
+        if not all(type(chart.get(k)) is int for k in ('SystemId', 'ItemId')):
+            raise KTCError('LoadFlowChart: the portal answered without the ids of the picture')
+        return guid, chart
+
+    def _cycle(self, node, wait):
+        guid, chart = self._load(node)
         system_id, item_id = chart['SystemId'], chart['ItemId']
         started = time.monotonic()
         static = chart.get('IsDynamic') is False        # a menu or overview picture: nothing to wait for
@@ -1029,22 +1205,36 @@ class KTC:
     def _await_values(self, guid, chart, wait):
         """Poll a loaded picture until its values have arrived: (what the picture shows, the
         status table, whether it settled). The portal also learns the alarm state this way."""
-        started = time.monotonic()
-        dynamics, details, before = {}, {'source': None, 'components': []}, None
-        while chart.get('IsDynamic') is not False:
-            self._sleep(max(0.0, min(self.config.poll, started + wait - time.monotonic())))
-            collect_dynamics(dynamics, self._flow('GetOPCDynamics', GUID=guid, systemId=chart['SystemId'], itemId=chart['ItemId'])['setCmds'])
+        dynamics, details = {}, {'source': None, 'components': []}
+
+        def poll():
+            nonlocal details
+            collect_dynamics(dynamics, self._flow('GetOPCDynamics', GUID=guid, systemId=chart['SystemId'],
+                                                  itemId=chart['ItemId']).get('setCmds'))
             details = parse_status_details(self.call('flow', 'GetStatusDetails', guid=guid))
-            signals = [s for c in details['components'] for s in c['signals']]
-            missing = sum(1 for s in signals if s['status'] != 'fresh')
-            # done when everything has a value, or when most has and nothing more is coming:
-            # a signal of a broken sensor stays without a value however long one waits
-            if signals and (missing == 0 or (missing == before and missing <= 0.2 * len(signals))):
-                break
-            if time.monotonic() - started >= wait:
-                return dynamics, details, False
-            before = missing
-        return dynamics, details, True
+            return [s for c in details['components'] for s in c['signals']]
+        settled = chart.get('IsDynamic') is False or self._until_settled(poll, wait)
+        return dynamics, details, settled
+
+    def _until_settled(self, poll, wait):
+        """Poll until every signal has a value, or until no new value has come for KTC_SETTLE
+        seconds once some are in (a signal of a broken sensor stays without a value however long
+        one waits), never longer than `wait`. True unless the wait ended it."""
+        started = time.monotonic()
+        best, last_new = 0, started
+        while True:
+            self._sleep(max(0.0, min(self.config.poll, started + wait - time.monotonic())))
+            signals = poll()
+            have = sum(1 for s in signals if s['status'] == 'fresh')
+            now = time.monotonic()
+            if signals and have == len(signals):
+                return True
+            if have > best:
+                best, last_new = have, now
+            elif best and now - last_new >= self.config.settle:
+                return True
+            if now - started >= wait:
+                return False
 
     def _reading(self, node, details, settled, wait, took):
         now = self._clock()
@@ -1076,16 +1266,17 @@ class KTC:
         if not settled:
             reading['note'] = (f'{total - with_value} of {total} signals had no value when the wait of {wait:g} s ended. '
                                'Some controllers answer slowly: ask again with a longer wait.')
+        elif with_value < total:
+            reading['note'] = (f'{total - with_value} of {total} signals have no value, and no new value came in the last '
+                               f'{self.config.settle:g} s: most likely the plant does not report them (a broken sensor, a meter '
+                               'that does not answer). Ask again with a longer wait if a value is expected.')
         return reading
 
     # -- components, blocks and their dialogs --------------------------------------------
     @contextlib.contextmanager
     def _picture(self, node):
         """The picture of a node, loaded: (guid, chart, what the picture says). Unloaded on the way out."""
-        guid = self.home['guid']
-        if guid == '-99':
-            raise KTCError("the portal's data service for live values did not answer at login (GUID -99): try again later")
-        chart = self._flow('LoadFlowChart', GUID=guid, systemIdStr=f'NAV_TREE_ID:{node["nav_id"]}', itemId=-1)
+        guid, chart = self._load(node)
         try:
             yield guid, chart, parse_flowchart(chart.get('Contents') or '', chart['ItemId'])
         finally:
@@ -1137,19 +1328,36 @@ class KTC:
             raise KTCError('InitSingleWrite: the portal answered without a result')
         return res
 
-    def _current(self, guid, chart, sub, var_id):
+    def _current(self, guid, chart, sub, var_id, kind):
         """InitSingleWrite once the dialog knows the field's value: just after it opens it does
         not yet. Without a value within the wait nothing may be written."""
         started = time.monotonic()
         while True:
             init = self._init(guid, chart, sub, var_id)
-            raw = init.get('CurrentValue')
-            if raw not in (None, '') and '---' not in str(raw):
+            if current_value(kind, init)[0] is not None:
                 return init
             if time.monotonic() - started >= self.config.wait:
                 raise KTCError(f'the portal has no current value for {init.get("InternalTag")}: nothing is written blind')
             self._sleep(max(0.0, min(self.config.poll, started + self.config.wait - time.monotonic())))
             self._flow('GetOPCDynamics', GUID=guid, systemId=chart['SystemId'], itemId=chart['ItemId'])
+
+    def _identity(self, guid, chart, flow, shape, entry, sub, init):
+        """What the portal says the written field belongs to: the caption the picture prints at the
+        shape, the name the dialog gives its component, the system, the block and its label, the
+        variable and the controller tag behind it (from the status table, where it shows one)."""
+        self._flow('GetOPCDynamics', GUID=guid, systemId=chart['SystemId'], itemId=chart['ItemId'])
+        rows = self._dialog_rows(parse_status_details(self.call('flow', 'GetStatusDetails', guid=guid)), entry)
+        variable = init.get('InternalTag')
+        return {'caption': flow['captions'].get(shape), 'component_name': sub.get('ComponentName'), 'system_id': chart['SystemId'],
+                'block': entry['block'], 'block_label': entry['label'], 'variable': variable,
+                'tag': next((s['signal'] for s in rows if s['variable'] == variable), None)}
+
+    @staticmethod
+    def _changed(before, now):
+        """What differs between the identity of a preview and the one read at the send. A tag that
+        one of the two reads did not show is not taken as a change."""
+        return [f'{key} was {before.get(key)!r}, is now {now.get(key)!r}' for key in before
+                if before.get(key) != now.get(key) and not (key == 'tag' and None in (before.get(key), now.get(key)))]
 
     @staticmethod
     def _pick_block(menu, name, block):
@@ -1193,19 +1401,14 @@ class KTC:
             shape, name = self._symbol(flow, node, component)
             entry = self._pick_block(self._menu(guid, chart, shape), name, block)
             with self._dialog(guid, chart, shape, entry['block']) as sub:
-                started, before, settled, rows = time.monotonic(), None, False, []
-                while True:
-                    self._sleep(max(0.0, min(self.config.poll, started + wait - time.monotonic())))
+                rows = []
+
+                def poll():
+                    nonlocal rows
                     self._flow('GetOPCDynamics', GUID=guid, systemId=chart['SystemId'], itemId=chart['ItemId'])
                     rows = self._dialog_rows(parse_status_details(self.call('flow', 'GetStatusDetails', guid=guid)), entry)
-                    missing = sum(1 for s in rows if s['status'] != 'fresh')
-                    # a variable the controller does not report stays without a value for ever
-                    if rows and (missing == 0 or (missing == before and missing < len(rows))):
-                        settled = True
-                        break
-                    if time.monotonic() - started >= wait:
-                        break
-                    before = missing
+                    return rows
+                settled = self._until_settled(poll, wait)
                 inits = [(w, self._init(guid, chart, sub, w['var_id'])) for w in parse_dialog(sub['Contents'])]
         table = {s['variable']: s for s in rows}
         fields = []
@@ -1242,7 +1445,7 @@ class KTC:
     # -- changing the plant ------------------------------------------------------------
     def prepare(self, system, component, block, variable, value):
         """Look up one settable variable and work out what a write would send. Sends no write.
-        The answer is the plan that write() takes."""
+        The answer is the plan that write() takes, once."""
         node = self.resolve(system)
 
         def read():
@@ -1261,7 +1464,8 @@ class KTC:
                     w, init = hits[0]
                     if w['kind'] not in ('number', 'choice', 'switch', 'text'):
                         raise KTCError(f'{init.get("InternalTag")} is a {w["kind"]} value: setting those is not built yet')
-                    init = self._current(guid, chart, sub, w['var_id'])
+                    init = self._current(guid, chart, sub, w['var_id'], w['kind'])
+                    identity = self._identity(guid, chart, flow, shape, entry, sub, init)
             current, _ = current_value(w['kind'], init)
             new, sends = wire_value(w['kind'], init, value)
             note = 'The portal states no limits for this value: check it against what the plant is built for.'
@@ -1271,7 +1475,7 @@ class KTC:
                     'block': entry['block'], 'block_label': entry['label'], 'variable': init.get('InternalTag'),
                     'title': w['title'] or None, 'kind': w['kind'], 'var_id': w['var_id'],
                     'current': {'value': current, 'text': init.get('DisplayValue')}, 'new': {'value': new, 'sends': sends},
-                    'note': note, '_current': init.get('CurrentValue')}
+                    'identity': identity, 'note': note, '_current': init.get('CurrentValue'), '_id': secrets.token_hex(8)}
             waiting = self._open_write(node, name, shape, entry['block'], w['kind'], init)
             if waiting:
                 plan['pending_write'] = waiting
@@ -1284,31 +1488,45 @@ class KTC:
         return self._run(read)
 
     def _writes_on(self):
-        if not self.config.writes:
+        if not self.config.writes_now():
             raise KTCError('writes are switched off in this installation: KTC_WRITES=1 in the settings file turns them on '
                            '(the environment does not count)')
 
     # -- the log of writes -----------------------------------------------------------------
-    def _log(self, entry):
+    def _log(self, entry, sync=False):
+        """Append one line to the log of writes. With sync the line is on the disk before this
+        returns, and so is the folder entry of a file that is new."""
         path = os.path.abspath(os.path.expanduser(self.config.audit))
+        if any(p == root or p.startswith(root + '/') for p in (path, os.path.realpath(path)) for root in NO_LOG_ROOTS):
+            raise OSError(errno.EINVAL, 'it is under /proc, /sys or /dev, where a file keeps nothing')
         home = self.home or {}
         line = json.dumps({'at': self._clock().replace(microsecond=0).isoformat(), 'user': home.get('user'),
                            'customer': home.get('customer'), **entry}, ensure_ascii=False) + '\n'
         data = line.encode('utf-8', 'backslashreplace')
         if os.path.lexists(path) and not os.path.isfile(path):
             raise OSError(errno.EINVAL, 'it is not a plain file')         # a device or a pipe keeps nothing
-        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        folder = os.path.dirname(path)
+        new = not os.path.lexists(path)
+        os.makedirs(folder, mode=0o700, exist_ok=True)
         fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NONBLOCK, 0o600)
         try:
             if os.write(fd, data) != len(data):
                 raise OSError(errno.ENOSPC, 'the line did not go in whole')
+            if sync:
+                os.fsync(fd)
         finally:
             os.close(fd)
+        if sync and new:
+            fd = os.open(folder, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
 
     def _log_or_stop(self, entry):
-        """The line that says a change is about to be sent. Without it nothing is sent."""
+        """The line that says a change is about to be sent, on the disk. Without it nothing is sent."""
         try:
-            self._log(entry)
+            self._log(entry, sync=True)
         except OSError as e:
             raise KTCError(f'the log of writes {os.path.expanduser(self.config.audit)} cannot be written ({e.strerror}): '
                            'nothing is sent without it') from None
@@ -1340,73 +1558,119 @@ class KTC:
     # -- sending ---------------------------------------------------------------------------
     def _send(self, method, about, what, args):
         """One call that changes the plant, sent once. Whatever goes wrong after it has left is
-        logged and is never a reason for a second try."""
+        logged and is never a reason for a second try. Accepted means an ErrorString that is empty."""
         try:
             res = self._post('flow', method, args, max(self.config.timeout, SEND_TIMEOUT))
-            if not isinstance(res, dict) or not ('ErrorString' in res or res.get('InvalidGUID')):
+            if not isinstance(res, dict) or not (isinstance(res.get('ErrorString'), str) or res.get('InvalidGUID') is True):
                 raise KTCError(f'{method}: the portal answered without a result')
-        except Exception as e:
-            self._log_after({**about, 'state': 'unknown', 'error': str(e)})
+        except Exception as e:  # noqa: BLE001
+            problem = self._log_after({**about, 'state': 'unknown', 'error': scrub(str(e))})
             raise KTCUnconfirmed(f'{what} was sent, but the portal\'s answer did not arrive ({e}): the change may or may not '
-                                 'have been made. Do not send it again: look in the portal, or read it again later.') from None
-        error = ('the portal no longer accepts this session, make a new preview' if res.get('InvalidGUID')
+                                 'have been made. Do not send it again: look in the portal, or read it again later.'
+                                 + (f' {problem}' if problem else '')) from None
+        error = ('the portal no longer accepts this session, make a new preview' if res.get('InvalidGUID') is True
                  else res.get('ErrorString') or None)
         if error:
-            self._log_after({**about, 'state': 'refused', 'error': error})
-            raise KTCError(f'the portal refused {what}: {error}')
+            problem = self._log_after({**about, 'state': 'refused', 'error': scrub(error)})
+            raise KTCError(f'the portal refused {what}: {error}' + (f' {problem}' if problem else ''))
         return res
 
     def write(self, plan, verify=None):
         """Send the write a plan from prepare() describes, then watch for the new value for up to
         `verify` seconds. A plant can take minutes to show a new value: not seeing it within the
-        wait is not a failure. The write call goes out once, whatever happens after it."""
+        wait is not a failure. A plan is good for one write, and the write call goes out once,
+        whatever happens after it."""
         self._writes_on()
+        _redeem(plan)
         verify = self.config.verify if verify is None else float(verify)
         node, variable = plan['system'], plan['variable']
+        sent = {}
 
         def attempt():                      # everything up to the send may be tried again with a new login
-            with self._picture(node) as (guid, chart, _):
+            if sent:
+                raise KTCError('the write was already on its way: it is not tried again')
+            with self._picture(node) as (guid, chart, flow):
+                entry = next((b for b in self._menu(guid, chart, plan['shape'])['blocks'] if b['block'] == plan['block']), None)
+                if entry is None:
+                    raise KTCError(f'the picture changed since the preview: {plan["component"]} has no block {plan["block"]} '
+                                   'any more. Make a new preview')
                 with self._dialog(guid, chart, plan['shape'], plan['block']) as sub:
-                    now = self._current(guid, chart, sub, plan['var_id'])
+                    now = self._current(guid, chart, sub, plan['var_id'], plan['kind'])
                     if now.get('InternalTag') != variable:
                         raise KTCError(f'the portal now has {now.get("InternalTag")} where {variable} was: make a new preview')
+                    checked = self._identity(guid, chart, flow, plan['shape'], entry, sub, now)
+                    changed = self._changed(plan['identity'], checked)
+                    if changed:
+                        raise KTCError(f'the picture changed since the preview: {"; ".join(changed)}. Nothing was sent: '
+                                       'make a new preview')
                     if now.get('CurrentValue') != plan['_current']:
                         raise KTCError(f'{variable} changed since the preview: it is now {now.get("DisplayValue")}, '
                                        f'not {plan["current"]["text"]}. Make a new preview')
-                    return self._send_value(plan, guid, chart, sub, verify)
-        return self._run(attempt)
+                    return self._send_value(plan, guid, chart, sub, verify, checked, sent)
+        return self._after_send(attempt, sent)
 
-    def _send_value(self, plan, guid, chart, sub, verify):
+    def _after_send(self, attempt, sent):
+        """Run a write or an acknowledgement. Once the portal has accepted it, its outcome is the
+        answer, and whatever fails after that (closing the dialog or the picture) becomes a note."""
+        try:
+            return self._run(attempt)
+        except Exception as e:  # noqa: BLE001
+            if 'result' not in sent:
+                raise
+            result = sent['result']
+            later = str(e) if isinstance(e, KTCError) else scrub(f'{type(e).__name__}: {e}')
+            result['note'] = (result.get('note', '') + f' After the change, something else failed: {later}').strip()
+            return result
+
+    def _send_value(self, plan, guid, chart, sub, verify, checked, sent):
         """The send and what follows it. Nothing in here may lead back into a retry."""
-        variable, sends = plan['variable'], plan['new']['sends']
+        variable, sends, kind = plan['variable'], plan['new']['sends'], plan['kind']
         where = {'system': plan['system']['path'], 'component': plan['component'], 'shape': plan['shape'], 'block': plan['block'],
                  'variable': variable}
         about = {'event': 'set_value', 'id': secrets.token_hex(4), **where, 'to': plan['new']['value']}
-        self._log_or_stop({**about, 'state': 'sending', 'from': plan['current']['value'], 'sends': sends})
+        self._log_or_stop({**about, 'state': 'sending', 'from': plan['current']['value'], 'sends': sends, 'checked': checked})
+        sent['sending'] = True
         res = self._send('WriteSingleValue', about, f'the write of {variable}', {
             'GUID': guid, 'systemId': chart['SystemId'], 'blockName': sub['BlockName'],
             'symbolShapeId': sub['SymbolShapeId'], 'blockVarId': plan['var_id'], 'newValue': sends})
         shows = res.get('DisplayValue')
         problems = [self._log_after({**about, 'state': 'accepted', 'portal_shows': shows})]
-        result = {'accepted': True, **where, 'from': plan['current'], 'to': plan['new'], 'portal_shows': shows, 'verified': False}
-        number = (parse_reading(shows) or [None])[0] if plan['kind'] == 'number' and isinstance(shows, str) else None
+        result = {'accepted': True, **where, 'from': plan['current'], 'to': plan['new'], 'portal_shows': shows, 'verified': False,
+                  'checked': checked}
+        sent['result'] = result
+        warnings = []
+        number = (parse_reading(shows) or [None])[0] if kind == 'number' and isinstance(shows, str) else None
         if isinstance(number, (int, float)) and number not in (plan['new']['value'], plan['current']['value']):
-            result['warning'] = (f'After the write the portal shows {shows}, which is neither the value before ({plan["current"]["text"]}) '
-                                 f'nor the value asked for ({plan["new"]["value"]}): look at it in the portal now.')
-        started = time.monotonic()
+            warnings.append(f'After the write the portal shows {shows}, which is neither the value before ({plan["current"]["text"]}) '
+                            f'nor the value asked for ({plan["new"]["value"]}): look at it in the portal now.')
+        started, last, other = time.monotonic(), None, None
         try:
             while verify > 0 and not result['verified']:
                 self._sleep(max(0.0, min(self.config.poll, started + verify - time.monotonic())))
                 seen = self._init(guid, chart, sub, plan['var_id'])
-                if _same_value(plan['kind'], seen.get('CurrentValue'), sends):
-                    result.update(verified=True, seen_after_seconds=round(time.monotonic() - started, 1))
-                elif time.monotonic() - started >= verify:
+                if seen.get('InternalTag') != variable:
+                    other = seen.get('InternalTag')           # an answer about something else proves nothing
+                elif current_value(kind, seen)[0] is not None:
+                    last = seen
+                    if _same_value(kind, seen.get('CurrentValue'), sends):
+                        result.update(verified=True, seen_after_seconds=round(time.monotonic() - started, 1))
+                if not result['verified'] and time.monotonic() - started >= verify:
                     break
-        except Exception:
+        except Exception:  # noqa: BLE001
             pass                              # the write is sent: a read-back that fails says nothing about it
+        if last is not None and not result['verified'] and not self._is_old(plan, last.get('CurrentValue')):
+            result['plant_shows'] = last.get('DisplayValue') or last.get('CurrentValue')
+            warnings.append(f'After the write the plant shows {result["plant_shows"]}, which is neither the value before '
+                            f'({plan["current"]["text"]}) nor the value asked for ({plan["new"]["value"]}): possibly a mis-scaled '
+                            'write. Look at it in the portal now.')
+        if other is not None and not result['verified']:
+            result['read_back'] = f'the portal answered the read-back about {other}, not {variable}; that answer was not used'
+        if warnings:
+            result['warning'] = ' '.join(warnings)
         if verify > 0:
             problems.append(self._log_after({**about, 'state': 'seen' if result['verified'] else 'not_seen',
-                                             'waited_seconds': round(time.monotonic() - started, 1)}))
+                                             'waited_seconds': round(time.monotonic() - started, 1),
+                                             **({'plant_shows': result['plant_shows']} if 'plant_shows' in result else {})}))
         if not result['verified']:
             result['note'] = ('The portal accepted the write. ' + (
                 f'The plant has not shown the new value within {verify:g} s, which is normal: a controller can take '
@@ -1415,6 +1679,13 @@ class KTC:
         if any(problems):
             result['log_warning'] = next(filter(None, problems))
         return result
+
+    @staticmethod
+    def _is_old(plan, raw):
+        """Whether a value read back is still the value the preview showed."""
+        if raw == plan['_current']:
+            return True
+        return plan['kind'] == 'number' and _number_in(raw) is not None and _number_in(raw) == _number_in(plan['_current'])
 
     def prepare_acknowledge(self, system, component, alarm=None):
         """The alarm acknowledgements the portal offers for one component. Sends nothing. With
@@ -1439,40 +1710,64 @@ class KTC:
                     raise KTCError(f'{name} has no alarm "{alarm}" to acknowledge (it has: {has})')
                 acks = hits
             plan = {'system': {k: node[k] for k in ('name', 'path', 'nav_id', 'system_id')}, 'component': name, 'shape': shape,
-                    'acknowledges': [a['label'] for a in acks], '_acks': acks}
-            unsure = [w for w in open_acks(read_log(self.config.audit), self._clock())
-                      if (w['system'], w['component']) == (node['path'], name) and w['alarm'] in plan['acknowledges']]
+                    'acknowledges': [a['label'] for a in acks], 'identity': {'caption': flow['captions'].get(shape), 'alarms': acks},
+                    '_acks': acks, '_id': secrets.token_hex(8)}
+            earlier = [w for w in recent_acks(read_log(self.config.audit), self._clock())
+                       if (w['system'], w['component']) == (node['path'], name) and w['alarm'] in plan['acknowledges']]
+            warnings = []
+            unsure = [w for w in earlier if w['state'] in ('sending', 'unknown')]
+            done = [w for w in earlier if w['state'] == 'accepted']
             if unsure:
-                plan['warning'] = ('An acknowledgement of ' + ', '.join(f'"{w["alarm"]}" (sent {w["sent_at"]})' for w in unsure)
-                                   + " was sent before and its outcome is not known: the portal's answer did not arrive. "
-                                   'Look at the alarm in the portal before anything is sent again.')
+                warnings.append('An acknowledgement of ' + ', '.join(f'"{w["alarm"]}" (sent {w["sent_at"]})' for w in unsure)
+                                + " was sent before and its outcome is not known: the portal's answer did not arrive. "
+                                'Look at the alarm in the portal before anything is sent again.')
+            if done:
+                warnings.append(', '.join(f'"{w["alarm"]}"' for w in done) + ' was acknowledged by this program at '
+                                + ', '.join(w['sent_at'] for w in done) + ' and the portal accepted it. The portal offers an '
+                                'acknowledgement whether or not the alarm is acknowledged: look at the alarm list (ktc_alarm_list) '
+                                'before sending it again.')
+            if warnings:
+                plan['warning'] = ' '.join(warnings)
             return plan
         return self._run(read)
 
     def acknowledge(self, plan):
-        """Acknowledge the alarms a plan from prepare_acknowledge() names. Each goes out once."""
+        """Acknowledge the alarms a plan from prepare_acknowledge() names. A plan is good once, and
+        each acknowledgement goes out once."""
         self._writes_on()
+        _redeem(plan)
         node = plan['system']
+        sent = {}
 
         def attempt():                      # everything up to the first send may be tried again with a new login
-            with self._picture(node) as (guid, chart, _):
+            if sent:
+                raise KTCError('the acknowledgement was already on its way: it is not tried again')
+            with self._picture(node) as (guid, chart, flow):
                 self._await_values(guid, chart, self.config.wait)
-                offered = {(a['component_id'], a['var_id']) for a in self._menu(guid, chart, plan['shape'])['acks']}
+                offered = {(a['component_id'], a['var_id']): a for a in self._menu(guid, chart, plan['shape'])['acks']}
+                checked = {'caption': flow['captions'].get(plan['shape']), 'alarms': []}
                 for a in plan['_acks']:
-                    if (a['component_id'], a['var_id']) not in offered:
+                    now = offered.get((a['component_id'], a['var_id']))
+                    if now is None:
                         raise KTCError(f'the portal no longer offers "{a["label"]}" for {plan["component"]}: it was acknowledged '
                                        'or the alarm is gone. Make a new preview')
-                return self._send_acks(plan, guid)
-        return self._run(attempt)
+                    checked['alarms'].append(now)
+                changed = self._changed(plan['identity'], checked)
+                if changed:
+                    raise KTCError(f'the picture changed since the preview: {"; ".join(changed)}. Nothing was sent: '
+                                   'make a new preview')
+                return self._send_acks(plan, guid, checked, sent)
+        return self._after_send(attempt, sent)
 
-    def _send_acks(self, plan, guid):
+    def _send_acks(self, plan, guid, checked, sent):
         """The sends of an acknowledgement. Nothing in here may lead back into a retry."""
         done, problems = [], []
         for a in plan['_acks']:
             about = {'event': 'acknowledge_alarm', 'id': secrets.token_hex(4), 'system': plan['system']['path'],
                      'component': plan['component'], 'alarm': a['label']}
             try:
-                self._log_or_stop({**about, 'state': 'sending'})
+                self._log_or_stop({**about, 'state': 'sending', 'checked': checked})
+                sent['sending'] = True
                 self._send('WriteAlarmAck', about, f'the acknowledgement of "{a["label"]}" on {plan["component"]}',
                            {'GUID': guid, 'componentId': a['component_id'], 'intVarId': a['var_id']})
             except KTCError as e:
@@ -1482,7 +1777,9 @@ class KTC:
             problems.append(self._log_after({**about, 'state': 'accepted'}))
             done.append(a['label'])
         result = {'accepted': True, 'system': plan['system']['path'], 'component': plan['component'], 'acknowledged': done,
+                  'checked': checked,
                   'note': 'The alarm counters and the alarm status of the point follow after a while. Do not send it again.'}
+        sent['result'] = result
         if any(problems):
             result['log_warning'] = next(filter(None, problems))
         return result
@@ -1543,7 +1840,10 @@ class KTC:
     def alarms(self, history=False, limit=50):
         """The alarm list as the portal's alarm module shows it: status, priority, system, tag, text
         and when the alarm was raised. With history: the alarm history, with when each returned.
-        The portal has no service for these: they are grids of its main page, ten rows at a time."""
+        The portal has no service for these: they are grids of its main page, ten rows at a time.
+        Rows can move while the pages are read (an alarm comes or goes), so the first page is read
+        again at the end; a list that changed is read once more, and `complete` is true only for a
+        list that was read to its end without changing."""
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
             raise KTCError('limit is a whole number of at least 1')
         limit = min(limit, MAX_ALARMS)
@@ -1570,16 +1870,47 @@ class KTC:
             else:
                 grid = grid_of(self._postback(page, fields, panel, panel_id,
                                               f'PortalModuleGroup_Id={group.group(1)},PortalModule_Id={module}'), panel_id)
-            rows = list(grid['rows'])
+            first, keys, rows, moved, why = grid, set(), [], False, None
+
+            def take(more):
+                nonlocal moved
+                new = [r for r in more if _alarm_key(r) not in keys]
+                moved = moved or len(new) < len(more)              # a row seen on an earlier page: the list moved
+                keys.update(_alarm_key(r) for r in new)
+                rows.extend(new)
+                return new
+            take(grid['rows'])
+            pages, bound = 1, MAX_ALARMS // max(1, len(grid['rows'])) + 2
             while len(rows) < limit and grid['more'] and grid['next']:
+                if pages >= bound:
+                    why = 'the pager did not come to an end'
+                    break
                 later = grid_of(self._postback(page, fields, panel, grid['next'], press=grid['next']), panel_id)
                 if later['page'] <= grid['page'] or not later['rows']:
+                    why = 'the pager names a later page that it does not go to'
                     break
-                rows += later['rows']
+                pages += 1
+                if not take(later['rows']):
+                    break
                 grid = later
-            return {'read_at': self._clock().strftime('%Y-%m-%d %H:%M:%S'), 'history': bool(history), 'alarms': rows[:limit],
-                    'complete': len(rows) <= limit and not grid['more']}
-        return self._read(read)
+            if pages > 1 and not moved:
+                again = parse_alarm_grid(self._main_page()[0], within=panel_id)
+                moved = ([_alarm_key(r) for r in again['rows']] != [_alarm_key(r) for r in first['rows']]
+                         or again['total'] != first['total'])
+            if not why and (len(rows) > limit or (grid['more'] and len(rows) >= limit)):
+                why = f'there are more rows than limit ({limit})'
+            elif not why and moved:
+                why = 'the list changed while it was read (an alarm came or went between two of its pages), so rows may be missing'
+            return rows, why
+
+        rows, why = self._read(read)
+        if why and why.startswith('the list changed'):
+            rows, why = self._read(read)
+        out = {'read_at': self._clock().strftime('%Y-%m-%d %H:%M:%S'), 'history': bool(history), 'alarms': rows[:limit],
+               'complete': why is None}
+        if why:
+            out['reason'] = why
+        return out
 
     def graphs(self, system=None):
         """The saved trend graphs of a system: name and id."""

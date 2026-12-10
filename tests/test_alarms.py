@@ -37,7 +37,7 @@ class Base(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         env = {'HOME': self.tmp.name, 'KTC_URL': self.stub.url, 'KTC_CUSTOMER': CUSTOMER, 'KTC_USER': USER,
-               'KTC_PASSWORD': PASSWORD, 'KTC_POLL': '0.01', 'KTC_WAIT': '0.3'}
+               'KTC_PASSWORD': PASSWORD, 'KTC_POLL': '0.01', 'KTC_WAIT': '0.3', 'KTC_SETTLE': '0.05'}
         patcher = mock.patch.dict(os.environ, env, clear=True)
         patcher.start()
         self.addCleanup(patcher.stop)

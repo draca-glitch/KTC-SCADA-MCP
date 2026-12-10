@@ -74,11 +74,16 @@ class StubPortal:
         self.write_lag = 0            # reads of a written field that still give the old value
         self.write_error = ''         # WriteSingleValue / WriteAlarmAck answer this ErrorString
         self.write_shows = None       # WriteSingleValue answers this DisplayValue instead of the new value's text
+        self.write_lands = None       # the value the plant ends at after a write, instead of the one sent
+        self.component_names = {}     # shape -> the ComponentName LoadSubChart gives, instead of one made from the plant
         self.on_write = None          # called when a WriteSingleValue arrives, before it is carried out
         self.spoil = {}               # method -> how its next calls are answered, one entry per call: None (as usual),
                                       # 'login' (done, but the answer is the login page), 'login_first' (not done, login page),
                                       # 'error' (done, HTTP 500), 'null' (done, d is null), 'invalid' (not done, InvalidGUID),
-                                      # 'list' (done, the body is a JSON list), 'garbage' (done, the answer is not HTTP)
+                                      # 'list' (done, the body is a JSON list), 'garbage' (done, the answer is not HTTP),
+                                      # 'cut' (done, an HTTP 500 whose body breaks off), 'deep' (done, JSON nested too deep),
+                                      # 'noerr' (done, an answer without ErrorString), 'echo' (not done, HTTP 500 that
+                                      # repeats the request, as an ASP.NET error page can)
         self.writes = []              # (block variable id, value) of every WriteSingleValue
         self.acks = []                # (component id, variable id) of every WriteAlarmAck
         self.calls = []               # (service path, method, args) of every script-service call
@@ -170,7 +175,8 @@ class StubPortal:
             has = ready and f['value'] is not None
             icon = ('<img src="getImage.aspx?itemId=WEB_OPC_INFO_MINI_2" title="Värde nyligen mottaget.">' if has else
                     '<img src="getImage.aspx?itemId=WEB_OPC_INFO_MINI_3" title="Väntar på värde.">')
-            rows += ('<tr>' + cell.format('Center', icon) + cell.format('Left', f'{TAG}DUC1.B{f["row"]:02}.{f["variable"].split(".")[-1]}')
+            tag = f.get('tag') or f'{TAG}DUC1.B{f["row"]:02}.{f["variable"].split(".")[-1]}'
+            rows += ('<tr>' + cell.format('Center', icon) + cell.format('Left', tag)
                      + cell.format('Left', f['value'] if has else '---') + cell.format('Center', DIALOG_TIME if has else '')
                      + cell.format('Left', f['variable']) + '</tr>')
         return rows
@@ -297,7 +303,9 @@ class StubPortal:
                 if not session['loaded'] or key not in self.dialogs:
                     return res
                 session.update(sub=key, subpolls=0)
-                return dict(res, Contents=self._dialog_contents(self.dialogs[key]), ComponentName='Brf Exempel-VC-X-',
+                name = next((c['name'] for c in self.plant if c['shape'] == key[0]), '???')
+                return dict(res, Contents=self._dialog_contents(self.dialogs[key]),
+                            ComponentName=self.component_names.get(key[0], f'Brf Exempel-VC-{name}'),
                             FriendlyMessage=None, IsDynamic=True)
             if method == 'UnloadSubChart':
                 session['sub'] = None
@@ -313,9 +321,9 @@ class StubPortal:
                     if self.write_error:
                         return {'ErrorString': self.write_error, 'FriendlyMessage': None, 'InternalTag': f['variable'], 'DisplayValue': None}
                     self.writes.append((f['id'], args['newValue']))
-                    f['pending'] = (args['newValue'], self.write_lag)
+                    f['pending'] = (self.write_lands or args['newValue'], self.write_lag)
                     return {'ErrorString': '', 'FriendlyMessage': None, 'InternalTag': f['variable'],
-                            'DisplayValue': self.write_shows or shown(f, args['newValue'])}
+                            'DisplayValue': shown(f, args['newValue']) if self.write_shows is None else self.write_shows}
                 if not ready or f['value'] is None:     # a dialog knows its values only a moment after it opened
                     return {'InternalTag': f['variable'], 'CurrentValue': None, 'EnumList': f.get('enum'), 'ErrorString': '',
                             'FriendlyMessage': None, 'FormatString': '', 'DisplayValue': None, 'TextBoolUserDefRes': f.get('texts'),
@@ -405,6 +413,9 @@ class StubPortal:
                     return self._send(200, stub.login_page())
                 if mode == 'invalid':
                     return self._send(200, json.dumps({'d': {'InvalidGUID': True, 'ErrorString': ''}}), 'application/json; charset=utf-8')
+                if mode == 'echo':
+                    return self._send(500, json.dumps({'Message': f'Invalid JSON primitive near: {args}', 'ExceptionType': 'System.Exception'}),
+                                      'application/json; charset=utf-8')
                 try:
                     result = stub.service(path, method, args, session)
                 except LookupError as e:
@@ -426,5 +437,17 @@ class StubPortal:
                 if mode == 'error':
                     return self._send(500, json.dumps({'Message': 'Servern svarade inte.', 'ExceptionType': 'System.Exception'}),
                                       'application/json; charset=utf-8')
+                if mode == 'cut':
+                    self.send_response(500)
+                    self.send_header('Content-Type', 'application/json; charset=utf-8')
+                    self.send_header('Content-Length', '5000')
+                    self.end_headers()
+                    self.wfile.write(b'{"Message":"Serv')
+                    self.close_connection = True
+                    return None
+                if mode == 'deep':
+                    return self._send(200, '[' * 200000, 'application/json; charset=utf-8')
+                if mode == 'noerr':
+                    return self._send(200, json.dumps({'d': {'DisplayValue': 'x'}}), 'application/json; charset=utf-8')
                 self._send(200, json.dumps({'d': None if mode == 'null' else result}), 'application/json; charset=utf-8')
         return Handler

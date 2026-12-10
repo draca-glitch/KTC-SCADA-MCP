@@ -23,7 +23,7 @@ class Base(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         env = {'HOME': self.tmp.name, 'KTC_URL': self.stub.url, 'KTC_CUSTOMER': CUSTOMER, 'KTC_USER': USER,
-               'KTC_PASSWORD': PASSWORD, 'KTC_POLL': '0.01', 'KTC_WAIT': '0.3', **self.extra_env}
+               'KTC_PASSWORD': PASSWORD, 'KTC_POLL': '0.01', 'KTC_WAIT': '0.3', 'KTC_SETTLE': '0.05', **self.extra_env}
         patcher = mock.patch.dict(os.environ, env, clear=True)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -119,8 +119,9 @@ class CacheTest(Base):
 
     def test_an_old_reading_is_not_reused(self):
         server.t_values({'system': 'Värmecentral'})
-        with mock.patch.object(server.time, 'monotonic', return_value=server.time.monotonic() + 3600):
-            server.t_values({'system': 'Värmecentral'})
+        for nav, (at, waited, reading) in list(server._cache.items()):
+            server._cache[nav] = (at - 3600, waited, reading)
+        server.t_values({'system': 'Värmecentral'})
         self.assertEqual(self.loads(), 2)
 
     def test_an_unsettled_reading_is_read_again_when_a_longer_wait_is_asked_for(self):

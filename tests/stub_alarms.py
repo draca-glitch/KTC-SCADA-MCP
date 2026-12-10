@@ -48,6 +48,8 @@ class AlarmDesk:
         self.names = dict(NAMES)
         self.endless = False          # a pager that always has another page
         self.stuck = False            # a pager that names a page after the last one and never gets there
+        self.window = 0               # a pager that shows this many page numbers at a time, with '...' around them
+        self.info = False             # a pager that states how many rows there are
         self.spoil = []               # how the next posts of the form are answered wrongly: 'error', 'login', 'garbage', 'no_panel'
         self.posts = []               # every form that was posted
         self.pressed = []             # buttons of the page that a post pressed, other than the pager's next
@@ -78,8 +80,18 @@ class AlarmDesk:
                        f'&#39;&#39;)">{h}</a></th>' for n, h in enumerate(heads))
         head += ''.join('<th scope="col" class="rgHeader" style="display:none;"><a href="#"></a></th>' for _ in range(hidden))
         pages = self._pages(module)
+        last = page + 1 if self.endless else pages + self.stuck
+        first = 1
+        if self.window:
+            first = (page - 1) // self.window * self.window + 1
+            last = min(first + self.window - 1, last)
         numbers = ''.join(('<a onclick="return false;" class="rgCurrentPage" href="#">' if n == page else '<a href="#">')
-                          + f'<span>{n}</span></a>' for n in range(1, (page + 1 if self.endless else pages + self.stuck) + 1))
+                          + f'<span>{n}</span></a>' for n in range(first, last + 1))
+        if self.window:
+            dots = '<a href="#"><span>...</span></a>'
+            numbers = (dots if first > 1 else '') + numbers + (dots if last < pages else '')
+        info = (f'<div class="rgWrap rgInfoPart">&nbsp;Sida <strong>{page}</strong> av <strong>{pages}</strong>, '
+                f'poster <strong>{len(self._rows(module))}</strong>.</div>') if self.info else ''
         pager = (
             f'<tfoot><tr class="rgPager"><td colspan="{len(heads)}"><table summary="Data pager" style="width:100%;">'
             '<caption><span style=\'display: none\'>Data pager</span></caption><thead><tr><th scope="col">Data pager</th></tr></thead>'
@@ -93,11 +105,11 @@ class AlarmDesk:
             f'<div id="{mid}_ctl00_ctl03_ctl01_PageSizeComboBox" class="RadComboBox"><table summary=""><caption>PageSizeComboBox</caption>'
             f'<tr class="rcbReadOnly"><td class="rcbInputCell"><input name="{m}$ctl00$ctl03$ctl01$PageSizeComboBox" type="text" '
             f'class="rcbInput" value="{self.page_size}" readonly="readonly" /></td><td class="rcbArrowCell"><a href="#">select</a></td></tr>'
-            f'</table><input name="{mid}_ctl00_ctl03_ctl01_PageSizeComboBox_ClientState" type="hidden" /></div></div></td></tr></tbody>'
+            f'</table><input name="{mid}_ctl00_ctl03_ctl01_PageSizeComboBox_ClientState" type="hidden" /></div></div>{info}</td></tr></tbody>'
             '</table></td></tr></tfoot>')
         shown = self._rows(module)[(page - 1) * self.page_size:page * self.page_size]
         if self.endless:
-            shown = self._rows(module)[:self.page_size]
+            shown = [dict(a, tag=f'{a["tag"]} p{page}') for a in self._rows(module)[:self.page_size]]
         body = ''.join(self._row(module, mid, n, a) for n, a in enumerate(shown))
         if not shown:
             body = f'<tr class="rgNoRecords"><td colspan="{len(heads)}" style="text-align:left;"><div>Inga poster att visa.</div></td></tr>'

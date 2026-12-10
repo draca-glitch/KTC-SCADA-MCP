@@ -62,6 +62,7 @@ works too. `KTC_*` variables in the environment win over both files, except `KTC
 | `KTC_CUSTOMER`, `KTC_USER`, `KTC_PASSWORD` | | The login |
 | `KTC_TZ` | `Europe/Stockholm` | Time zone of the plant (the portal shows clock times only) |
 | `KTC_WAIT` | `60` | Seconds to wait at most for the values of a picture or of a dialog; a reading returns as soon as they are in |
+| `KTC_SETTLE` | `15` | A picture whose values stop coming is taken as complete once no new value has come for this many seconds (never beyond `KTC_WAIT`); a dialog's value is waited for the whole `KTC_WAIT` |
 | `KTC_POLL` | `3` | Seconds between two polls while waiting |
 | `KTC_CACHE` | `45` | Seconds a reading is reused by the MCP server |
 | `KTC_SESSION_IDLE` | `300` | Seconds the MCP server keeps its login when idle; `0` logs in and out per call |
@@ -94,22 +95,37 @@ Off by default. With `KTC_WRITES=1` in the settings file the two write tools wor
    minutes, and a newer preview of the same variable replaces it.
 
 Before anything is sent the client checks that the value fits the kind of the variable: a plain number such as `55`
-or `55,5` with no more decimals than the portal allows (`1e3`, `5 5` and the like are refused), one of the choices,
-a switch, a text. It checks that the portal knows the current value and that this is still the value the preview
-showed. It cannot check whether the value is sensible for the plant: the portal states no limits, so a setpoint of
-90 °C passes.
+or `55,5` with no more decimals than the portal allows, one of the choices, a switch, a text. A number given as text
+is refused when it has an exponent or a space (`"1e3"`, `"5 5"`) or when it could be a thousands separator (`"1,000"`,
+`"1.500"`: give `1000` or `1,5`). A JSON number is taken as the number it is: `1e3` in JSON arrives as 1000 and is
+sent as `1000`. A switch takes `true` or `false`, or the words the field itself shows; a word that the field uses for
+both states is refused. It cannot check whether the value is sensible for the plant: the portal states no limits, so
+a setpoint of 90 °C passes.
+
+The portal has to show a current value first: a number, one of the field's choices, a switch state or a text that is
+not a placeholder such as `---`. Without one nothing is written blind. The preview records what the variable belongs
+to: the caption the picture shows at the symbol, the name the portal gives the dialog's component, the system, the
+block and its label, the variable and the controller tag behind it. At the send all of it is read again, and the write
+is refused with "the picture changed since the preview" when any of it differs, or when the value is no longer the one
+the preview showed. An acknowledgement is bound the same way to the caption and to the label and ids of each alarm.
+The result and the log line of the send name what was read again (`checked`). In the library a plan from `prepare()` or
+`prepare_acknowledge()` is good for one `write()` or `acknowledge()`.
 
 A change is written to the log of writes before it is sent, and nothing is sent when that line cannot be written
-whole to a plain file.
+whole to a plain file and flushed to the disk. A log under `/proc`, `/sys` or `/dev` is refused.
 The portal's answer is logged after it: `accepted`, `refused`, or `unknown` when the answer did not arrive. The call
 that changes the plant goes out once. When its answer is lost the tool says that the change may or may not have been
-made and does not try again.
+made and does not try again. Once the portal has accepted a change, the answer is that outcome: a failure after it
+(closing the dialog, a later read) is added as a note, and a log that could not be written afterwards is said too.
 
 After a write the client watches for the new value for `KTC_VERIFY` seconds. A controller can take minutes to report
 it, so `verified: false` means "not seen yet". The variable is then marked with `pending_write` in `ktc_block` until a
 later read sees the value (which is logged too), a newer write to the same variable takes its place, or 24 hours have
 passed. A new preview for that variable carries a warning
-while a write is still on its way.
+while a write is still on its way. A read-back that shows neither the old value nor the new one is reported as
+`plant_shows` with a warning, since that can be a mis-scaled write. A preview of an acknowledgement warns when this
+program acknowledged the same alarm in the last 24 hours, since the portal offers the acknowledgement whether or not
+the alarm is already acknowledged.
 
 What these guards are: protection against mistakes, such as a slip of the agent, a stale preview or a write sent
 twice. What they are not: a barrier against someone who can run code as this user. The token goes back to the same
@@ -150,6 +166,12 @@ ktc pending                                         # writes the plant has not s
 - The portal's status table has signal names but no units, its picture has units but no signal names. Units are paired
   by value and left out when the pairing is not certain.
 - Alarm status codes are passed on as numbers. Their meaning is not documented.
+- The alarm list is read ten rows a page. Rows can move while the pages are read, so the first page is read again at
+  the end and a list that changed is read once more. `complete: true` means the whole list was read and did not change
+  meanwhile; otherwise `complete: false` and `reason` says why. A row that leaves beyond the first page is noticed only
+  where the pager states the number of rows.
+- The MCP server refuses argument names a tool does not take and values of the wrong kind, and runs nothing for a
+  `tools/call` without an id. Passwords, cookies and the session id are taken out of every error text.
 - The portal offers an acknowledgement for a component only once the picture has received its values, so listing
   components waits for that.
 - Logging in from here does not log out a browser session of the same user.

@@ -479,7 +479,7 @@ class WireValueTest(unittest.TestCase):
     def test_plain_numbers(self):
         for value, decimals, wire in ((55, 1, '55'), ('55,5', 1, '55.5'), (55.5, 1, '55.5'), ('-3', 0, '-3'), ('+5', 0, '5'),
                                       ('52,0', 1, '52'), (52.0, 0, '52'), ('0.00001', 5, '0.00001'), (1e-05, 5, '0.00001'),
-                                      ('-0', 0, '0'), (' 55 ', 1, '55'), ('1,000', 3, '1')):
+                                      ('-0', 0, '0'), (' 55 ', 1, '55'), ('0,125', 3, '0.125')):
             with self.subTest(value):
                 self.assertEqual(self.number(value, decimals), wire)
 
@@ -492,7 +492,7 @@ class WireValueTest(unittest.TestCase):
 
     def test_more_decimals_than_the_portal_takes(self):
         with self.assertRaisesRegex(KTCError, 'at most 1 decimal'):
-            self.number('1,000')
+            self.number('1,25')
         with self.assertRaisesRegex(KTCError, 'a whole number'):
             self.number('55,5', 0)
 

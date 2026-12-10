@@ -103,7 +103,9 @@ A list has `CurrentValue: "B-Larm{{{2"` and `EnumList: ["0:Ingen", "1:C-Larm", .
 
 `WriteSingleValue {GUID, systemId, blockName, symbolShapeId, blockVarId, newValue}` writes. `newValue` is a string: a
 number with a decimal point (`55.5`), the key of a list entry (`3`), `True` or `False`, or the text. The answer is
-`{ErrorString, DisplayValue, InternalTag}`; an empty `ErrorString` means the portal took it.
+`{ErrorString, DisplayValue, InternalTag}`; an empty `ErrorString` means the portal took it. This client counts a
+change as accepted only on an `ErrorString` that is an empty text: an answer without one (missing or `null`) leaves the
+outcome unknown.
 
 `WriteAlarmAck {GUID, componentId, intVarId}` with the two numbers of the `ALARMACK$` menu entry acknowledges; the
 answer is `{ErrorString}`.
@@ -152,7 +154,9 @@ ending in `pnlSys`, the alarm text the one ending in `pnlText`; tag and times ar
 `display:none` carry ids and flags, the first `True`/`False` of the alarm list being "acknowledged". The history has no
 status and adds the time the alarm returned. The grid shows ten rows; the pager's next button (class `rgPageNext`) is
 pressed by posting the form with the button's name, and the page numbers (`rgNumPart`, the current one of class
-`rgCurrentPage`) tell whether there is a later page. Pressing next on the last page stays there. A plain `GET` of the
+`rgCurrentPage`) tell whether there is a later page; a pager that shows only some numbers ends them with `...`. A
+pager may also state the number of rows (class `rgInfoPart`); whether this portal's does is not known. Pressing next
+on the last page stays there. A plain `GET` of the
 page in the same session shows the module last opened, on its first page.
 
 Seen on a real plant: an alarm that is acknowledged while its cause is gone leaves the list and stands in the history;

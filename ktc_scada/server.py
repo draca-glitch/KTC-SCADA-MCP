@@ -17,6 +17,7 @@ import atexit
 import contextlib
 import datetime
 import json
+import math
 import os
 import secrets
 import sys
@@ -25,7 +26,8 @@ import time
 import traceback
 
 from . import __version__
-from .client import KTC, KTCError, _fold, filter_components, format_summary, load_config, open_writes, read_log
+from .client import (DEFAULT_VERIFY, DEFAULT_WAIT, KTC, KTCError, _fold, filter_components, format_summary, load_config,
+                     open_writes, read_log, scrub)
 
 SERVER_INFO = {'name': 'ktc-scada', 'version': __version__}
 INSTRUCTIONS = (
@@ -43,8 +45,9 @@ INSTRUCTIONS = (
     'the portal accepted but that is not visible yet is normal and must not be sent again. The same holds when an '
     'error says a change may or may not have been made: say so to the user, and read the value later.')
 MAX_WAIT = 180.0
-ALARM_NOTE = ("These are the points whose live alarm status is not zero. The portal's own alarm list (alarm text, "
-              'time, who acknowledged) is not read by this version; the meaning of the status codes is not documented.')
+ALARM_NOTE = ("These are the points whose live alarm status is not zero. The portal's own alarm list, with alarm text "
+              'and time, is what ktc_alarm_list reads (who acknowledged is not read); the meaning of the status codes is not '
+              'documented.')
 
 _config = None
 _shared = None                 # the logged-in client kept between tool calls
@@ -239,6 +242,16 @@ def _shown(plan):
     return {k: v for k, v in plan.items() if not k.startswith('_') and k != 'var_id'}
 
 
+def _given_token(a):
+    """The confirm_token of a call, or None for a preview. Anything but a text is refused."""
+    token = a.get('confirm_token')
+    if token is None:
+        return None
+    if not isinstance(token, str) or not token:
+        raise KTCError('confirm_token is the text a preview gave: leave it out to get a preview')
+    return token
+
+
 def t_component(a):
     with session() as k:
         return k.components(a.get('system'), a.get('component'))
@@ -254,9 +267,10 @@ def t_set_value(a):
     _need(a, 'component', 'block', 'variable', 'value')
     made_for = _made_for(a, ('system', 'component', 'block', 'variable'), ('value',))
     verify = _seconds(a, 'verify_wait')
+    token = _given_token(a)
     with session() as k:
-        if a.get('confirm_token'):
-            plan = _redeem(a['confirm_token'], 'ktc_set_value', made_for)
+        if token:
+            plan = _redeem(token, 'ktc_set_value', made_for)
             try:
                 return k.write(plan, verify)
             finally:
@@ -266,7 +280,7 @@ def t_set_value(a):
 
 
 def _offer(out, tool, made_for, plan, what):
-    if cfg().writes:
+    if cfg().writes_now():
         out['confirm_token'] = _token(tool, made_for, plan)
         out['next'] = (f'Nothing has been sent. Show the user {what}' + (' and the warning' if out.get('warning') else '')
                        + f'. Only when the user says yes in the conversation, call {tool} '
@@ -280,9 +294,10 @@ def _offer(out, tool, made_for, plan, what):
 def t_acknowledge_alarm(a):
     _need(a, 'component')
     made_for = _made_for(a, ('system', 'component', 'alarm'))
+    token = _given_token(a)
     with session() as k:
-        if a.get('confirm_token'):
-            plan = _redeem(a['confirm_token'], 'ktc_acknowledge_alarm', made_for)
+        if token:
+            plan = _redeem(token, 'ktc_acknowledge_alarm', made_for)
             try:
                 return k.acknowledge(plan)
             finally:
@@ -316,8 +331,10 @@ def t_documents(a):
 SYSTEM = {'type': 'string', 'description': 'System name as ktc_systems lists it (case and å/ä/ö do not matter, a unique part is '
                                            'enough), the end of its path when several share a name ("Hus B / Värmecentral"), or '
                                            'its nav_id or system_id. May be left out when there is only one system.'}
-WAIT = {'type': 'number', 'description': f'Seconds to wait for the values to arrive, at most {MAX_WAIT:g}. Default from the '
-                                         'settings (20). Raise it for a system that reports many signals without a value.'}
+WAIT = {'type': 'number', 'description': f'Seconds to wait at most for the values to arrive, at most {MAX_WAIT:g}. Default from '
+                                         f'the settings ({DEFAULT_WAIT:g}). A reading ends earlier once every value is in, or once '
+                                         'no new value has come for KTC_SETTLE seconds. Raise it when a result says signals had '
+                                         'no value when the wait ended.'}
 REFRESH = {'type': 'boolean', 'description': 'Read from the portal again even if a reading from the last minute is at hand.'}
 
 COMPONENT = {'type': 'string', 'description': 'Component name as the picture shows it (VV1-GT1), a unique part of it, or the '
@@ -347,8 +364,9 @@ TOOLS = [
     ('ktc_alarm_list', 'The alarm list as the portal shows it under alarm handling: per alarm its status in the portal\'s words '
      '(active or not, acknowledged or not), acknowledged as true or false, priority, system, tag, text, when it was raised and '
      'whether it was forwarded. history=true gives the alarm history instead: alarms that are over, with when each returned. '
-     'Newest first, as the portal sorts them. complete=false means there are more rows than limit. To acknowledge an alarm '
-     'use ktc_acknowledge_alarm on the component the tag names.',
+     'Newest first, as the portal sorts them. complete=true only when the whole list was read and did not change while its '
+     'pages were read; otherwise complete=false and reason says why (more rows than limit, the list changed while it was read, '
+     'a pager that does not end). To acknowledge an alarm use ktc_acknowledge_alarm on the component the tag names.',
      {'history': {'type': 'boolean', 'description': 'The alarm history instead of the alarms that are open now.'},
       'limit': {'type': 'integer', 'description': 'Rows at most, default 50, never more than 500.'}}, [], t_alarm_list),
     ('ktc_graphs', 'The saved trend graphs of a system: name and id. (Reading the history itself is not built yet.)',
@@ -376,7 +394,8 @@ TOOLS = [
       'value': {'type': ['number', 'string', 'boolean'], 'description': 'The new value: a number, one of the choices, true/false or '
                                                                          'one of the two texts of a switch, or a text.'},
       'confirm_token': TOKEN,
-      'verify_wait': {'type': 'number', 'description': f'Seconds to wait for the new value to show, 0 to {MAX_WAIT:g}. Default from the settings (30).'}},
+      'verify_wait': {'type': 'number', 'description': f'Seconds to wait for the new value to show, 0 to {MAX_WAIT:g}. Default from the '
+                                                       f'settings ({DEFAULT_VERIFY:g}).'}},
      ['component', 'block', 'variable', 'value'], t_set_value),
     ('ktc_acknowledge_alarm', 'Acknowledge an alarm of a component (what "Kvittera" in the portal does). Without confirm_token it '
      'only answers with a preview of what the portal offers to acknowledge on that component; after the user\'s yes, call again '
@@ -408,27 +427,59 @@ def handle(req):
     if method == 'ping':
         return {}
     if method == 'tools/list':
-        return {'tools': [{'name': n, 'description': d, 'inputSchema': {'type': 'object', 'properties': p, 'required': r},
+        return {'tools': [{'name': n, 'description': d,
+                           'inputSchema': {'type': 'object', 'properties': p, 'required': r, 'additionalProperties': False},
                            'annotations': {'readOnlyHint': n not in CHANGING, 'destructiveHint': n in CHANGING,
                                            'idempotentHint': n not in CHANGING, 'openWorldHint': True}}
                           for n, d, p, r, _ in TOOLS]}
     if method == 'tools/call':
-        p = req.get('params') or {}
-        name, args = p.get('name'), p.get('arguments') or {}
-        if name not in TOOL_MAP:
-            return {'content': [{'type': 'text', 'text': f'unknown tool {name}'}], 'isError': True}
+        if rid is None:
+            return None                   # a notification gets no answer, so it may not change anything either
+        p = req.get('params')
+        p = p if isinstance(p, dict) else {}
+        name, args = p.get('name'), p.get('arguments')
+        if not isinstance(name, str) or name not in TOOL_MAP:
+            return _error(f'unknown tool {name}' if isinstance(name, str) or name is None else 'the tool name must be a text')
+        if args is None:
+            args = {}
+        if not isinstance(args, dict):
+            return _error(f'the arguments of {name} must be an object')
         try:
+            _check_arguments(name, args)
             out = TOOL_MAP[name][4](args)
             text = out if isinstance(out, str) else json.dumps(out, ensure_ascii=False, indent=1)
-            return {'content': [{'type': 'text', 'text': text}]}
+            return {'content': [{'type': 'text', 'text': scrub(text)}]}
         except KTCError as e:
-            return {'content': [{'type': 'text', 'text': f'KTC error: {e}'}], 'isError': True}
+            return _error(f'KTC error: {e}')
         except Exception as e:  # noqa: BLE001
-            print(traceback.format_exc(), file=sys.stderr)
-            return {'content': [{'type': 'text', 'text': f'{type(e).__name__}: {e}'}], 'isError': True}
+            print(scrub(traceback.format_exc()), file=sys.stderr)
+            return _error(f'{type(e).__name__}: {e}')
     if rid is not None:
         raise LookupError(method)
     return None
+
+
+def _error(text):
+    return {'content': [{'type': 'text', 'text': scrub(text)}], 'isError': True}
+
+
+JSON_TYPES = {'string': lambda v: isinstance(v, str), 'boolean': lambda v: isinstance(v, bool),
+              'integer': lambda v: type(v) is int, 'number': lambda v: type(v) in (int, float) and math.isfinite(v)}
+
+
+def _check_arguments(name, args):
+    """The arguments a tool was called with, against its schema: no names it does not take, and
+    each value of the kind it says. null counts as left out."""
+    props = TOOL_MAP[name][2]
+    unknown = sorted(set(args) - set(props))
+    if unknown:
+        raise KTCError(f'{name} has no argument {", ".join(unknown)} (it takes: {", ".join(props) or "none"})')
+    for key, value in args.items():
+        kinds = props[key].get('type')
+        kinds = [kinds] if isinstance(kinds, str) else kinds or []
+        if value is not None and kinds and not any(JSON_TYPES[k](value) for k in kinds):
+            shown = json.dumps(value, ensure_ascii=False)[:40]
+            raise KTCError(f'{key} must be {" or ".join(("an " if k[0] in "aeiou" else "a ") + k for k in kinds)}, not {shown}')
 
 
 def main():
@@ -458,7 +509,7 @@ def serve():
             send({'jsonrpc': '2.0', 'id': rid, 'error': {'code': -32601, 'message': f'method not found: {e}'}})
         except Exception as e:  # noqa: BLE001
             if rid is not None:
-                send({'jsonrpc': '2.0', 'id': rid, 'error': {'code': -32603, 'message': str(e)}})
+                send({'jsonrpc': '2.0', 'id': rid, 'error': {'code': -32603, 'message': scrub(str(e))}})
 
 
 if __name__ == '__main__':
