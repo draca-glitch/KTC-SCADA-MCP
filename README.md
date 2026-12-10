@@ -61,7 +61,7 @@ works too. `KTC_*` variables in the environment win over both files, except `KTC
 | `KTC_URL` | | The login page, e.g. `https://online.ktc.se/Portal/Login/Login.aspx?kund=ktc` |
 | `KTC_CUSTOMER`, `KTC_USER`, `KTC_PASSWORD` | | The login |
 | `KTC_TZ` | `Europe/Stockholm` | Time zone of the plant (the portal shows clock times only) |
-| `KTC_WAIT` | `20` | Seconds to wait for the values of a picture |
+| `KTC_WAIT` | `60` | Seconds to wait at most for the values of a picture or of a dialog; a reading returns as soon as they are in |
 | `KTC_POLL` | `3` | Seconds between two polls while waiting |
 | `KTC_CACHE` | `45` | Seconds a reading is reused by the MCP server |
 | `KTC_SESSION_IDLE` | `300` | Seconds the MCP server keeps its login when idle; `0` logs in and out per call |

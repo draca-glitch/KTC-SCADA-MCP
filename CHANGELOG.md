@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.1 (2026-12-10)
+
+- **`KTC_WAIT` is 60 seconds by default** (was 20). On a real plant 20 seconds was too short for the dialogs of some
+  signals, which ask the controller before they show a value, so a setting or an acknowledgement stopped with "no current
+  value". An ordinary reading is not slowed down: it returns as soon as the values are in.
+
 ## 0.2.0 (2026-12-09)
 
 - **Alarm list**: `ktc_alarm_list` (command line `ktc alarm-list`) reads the portal's alarm list with status, priority,

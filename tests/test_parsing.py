@@ -42,6 +42,11 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual((c.customer, c.user, c.password, c.wait), ('Brf Exempel', 'operator', 'hemligt', 30.0))
         self.assertEqual((c.base, c.login_path), ('https://portal.example.com/Portal/', 'Login/Login.aspx?kund=demo'))
 
+    def test_the_wait_is_a_minute_unless_set(self):
+        self.write(self.settings, f'KTC_URL={URL}\nKTC_CUSTOMER=x\n', 0o644)
+        self.write(self.secrets, 'KTC_USER=u\nKTC_PASSWORD=p\n')
+        self.assertEqual(self.load().wait, 60.0)
+
     def test_one_private_file_with_everything_works(self):
         self.write(self.secrets, f'KTC_URL={URL}\nKTC_CUSTOMER=Brf Exempel\nKTC_USER=operator\nKTC_PASSWORD=hemligt\n')
         os.remove(self.settings) if os.path.exists(self.settings) else None

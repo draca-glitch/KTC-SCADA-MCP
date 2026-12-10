@@ -134,7 +134,7 @@ class Config:
     user: str
     password: str
     tz_name: str = 'Europe/Stockholm'
-    wait: float = 20.0
+    wait: float = 60.0
     poll: float = 3.0
     cache: float = 45.0
     session_idle: float = 300.0
@@ -192,7 +192,7 @@ def load_config(settings_file=None, secrets_file=None, environ=None):
         raise KTCError(f'{", ".join(missing)} not set (looked in the environment, {settings_path} and {secrets_path})')
     return Config(
         url=values['KTC_URL'], customer=values['KTC_CUSTOMER'], user=values['KTC_USER'], password=values['KTC_PASSWORD'],
-        tz_name=values.get('KTC_TZ', 'Europe/Stockholm'), wait=float(values.get('KTC_WAIT', 20)),
+        tz_name=values.get('KTC_TZ', 'Europe/Stockholm'), wait=float(values.get('KTC_WAIT', 60)),
         poll=float(values.get('KTC_POLL', 3)), cache=float(values.get('KTC_CACHE', 45)),
         session_idle=float(values.get('KTC_SESSION_IDLE', 300)), timeout=float(values.get('KTC_TIMEOUT', 40)),
         allow_http=values.get('KTC_ALLOW_HTTP') == '1', writes=writes,
